@@ -1,0 +1,20 @@
+# Perry build outputs
+dist/
+*.o
+
+# Generated type stubs (regenerate with `perry types`)
+.perry/types/
+
+# Node modules
+node_modules/
+
+# IDE
+.vscode/
+.idea/
+
+# dev
+/data
+
+# output
+/json-similarity
+/jsim
