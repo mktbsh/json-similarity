@@ -1,31 +1,24 @@
 [tools]
-go = "1.26.2"
+go = "1.26.12"
 
-[env]
-GOEXPERIMENT = "jsonv2"
-CGO_ENABLED = "0"
-
-[tasks.download]
-description = "Download dependencies"
-run = "go mod download"
-
-[tasks.vet]
-description = "Run go vet"
-run = "go vet ./..."
-
-[tasks.test]
-description = "Run tests"
-run = "go test ./..."
-
-[tasks.build]
-description = "Build the project"
-run = "go build -trimpath -ldflags '-s' -o dist/json-similarity ."
+[tasks.verify]
+description = "Check formatting, vet, race tests, build and CLI smoke"
+run = "sh scripts/verify.sh"
 
 [tasks.ci]
-description = "Run CI tasks"
-depends = ["download", "vet", "test", "build"]
+depends = ["verify"]
 
-[tasks.sizecheck]
-env = { GSA_VERSION = "v1.12.4" }
-description = "Check the size of the built binary"
-run = "go run github.com/Zxilly/go-size-analyzer/cmd/gsa@${GSA_VERSION} dist/json-similarity --web --open"
+[tasks.build]
+run = "go build -trimpath -ldflags='-s -w' -o dist/json-similarity ."
+
+[tasks.test]
+run = "go test ./..."
+
+[tasks.vet]
+run = "go vet ./..."
+
+[tasks.bench]
+run = "go test -run '^$' -bench=. -benchmem ./internal/shape"
+
+[tasks.fuzz]
+run = "go test ./internal/shape -run '^$' -fuzz=FuzzSelfDiff -fuzztime=10s"

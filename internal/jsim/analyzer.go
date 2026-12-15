@@ -10,9 +10,12 @@ package jsim
 
 import (
 	"cmp"
+	"encoding/json"
 	"maps"
 	"slices"
 	"strconv"
+
+	"github.com/mktbsh/json-similarity/internal/shape"
 )
 
 // ValueKind は JSON 値の種別。null / 空配列 / 空オブジェクトを別 kind として扱い、
@@ -56,7 +59,7 @@ func kindOf(v any) ValueKind {
 		return KindNull
 	case bool:
 		return KindBoolean
-	case float64:
+	case json.Number, float64:
 		return KindNumber
 	case string:
 		return KindString
@@ -71,7 +74,7 @@ func kindOf(v any) ValueKind {
 		}
 		return KindObject
 	default:
-		// json.Number など。本ツールでは標準 Decoder を使うので通常到達しない
+		// Unreachable for JSON input.
 		return KindNull
 	}
 }
@@ -93,13 +96,15 @@ func walk(v any, path string, acc map[string]*PathInfo) {
 	switch x := v.(type) {
 	case string:
 		info.Values.Add(x)
+	case json.Number:
+		info.Values.Add(x.String())
 	case float64:
 		info.Values.Add(strconv.FormatFloat(x, 'f', -1, 64))
 	case bool:
 		info.Values.Add(strconv.FormatBool(x))
 	case map[string]any:
 		for k, child := range x {
-			walk(child, path+"."+k, acc)
+			walk(child, shape.PropertyPath(path, k), acc)
 		}
 	case []any:
 		for _, item := range x {
@@ -434,5 +439,20 @@ func Analyze(samples []any, threshold float64) Analysis {
 	return Analysis{
 		Clusters:       clusters,
 		Discriminators: discs,
+	}
+}
+
+// Redact drops examples and discriminator values before emitting a structural report.
+func (a *Analysis) Redact() {
+	for _, c := range a.Clusters {
+		for i := range c.Required {
+			c.Required[i].Samples = nil
+		}
+		for i := range c.Optional {
+			c.Optional[i].Samples = nil
+		}
+	}
+	for i := range a.Discriminators {
+		a.Discriminators[i].ValuesPerCluster = nil
 	}
 }

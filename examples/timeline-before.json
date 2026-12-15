@@ -1,0 +1,11 @@
+{
+  "data": {
+    "timeline": {
+      "entries": [
+        {"result": {"__typename": "Tweet", "rest_id": "1", "legacy": {"full_text": "synthetic text", "favorite_count": 1}}},
+        {"result": {"__typename": "Tweet", "rest_id": "2", "legacy": {"full_text": "synthetic example", "favorite_count": 4}}}
+      ]
+    }
+  },
+  "extensions": {"request_id": "ignored"}
+}
