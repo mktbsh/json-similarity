@@ -29,6 +29,10 @@ func WriteMarkdown(w io.Writer, a Analysis, samples []any, beautify bool) error 
 	if len(a.Discriminators) > 0 {
 		b.WriteString("## Discriminator Candidates\n")
 		for _, d := range a.Discriminators {
+			if d.ValuesPerCluster == nil {
+				fmt.Fprintf(&b, "- `%s`\n", d.Path)
+				continue
+			}
 			parts := make([]string, len(d.ValuesPerCluster))
 			for i, vs := range d.ValuesPerCluster {
 				parts[i] = fmt.Sprintf("cluster%d=[%s]", i+1, strings.Join(vs, ", "))
@@ -62,6 +66,9 @@ func WriteMarkdown(w io.Writer, a Analysis, samples []any, beautify bool) error 
 		}
 		b.WriteString("\n")
 
+		if samples == nil {
+			continue
+		}
 		b.WriteString("### Representative Sample\n")
 		b.WriteString("```json\n")
 		var (

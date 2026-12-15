@@ -1,137 +1,93 @@
 # json-similarity
 
-[English](./README.md) | 日本語
+[English](README.md) | 日本語
 
-JSON 構造類似度を Jaccard 係数で計算し、AI エージェントに渡す型定義生成サマリを出力する CLI。Go 1.26 標準パッケージのみで実装。
+保存済みのAPIレスポンスを比較し、クライアントが壊れそうな箇所とTypeScriptの型候補を出すGo製CLIです。
+ネットワーク通信は行いません。Goの外部依存もありません。
+サンプルは架空のデータであり、X（Twitter）の現行仕様ではありません。
 
-## ビルド
+## GraphQLクライアントを直す
 
-```sh
-# Go 1.26 が必要
-go version
-
-# ローカルビルド
-go build -o json-similarity .
-
-# サイズ最適化したリリースビルド
-go build -ldflags="-s -w" -trimpath -o json-similarity .
-
-# 直接インストール
-go install github.com/mktbsh/json-similarity@latest
-```
-
-長いタイポを避けたい場合は shell alias を設定するのが現実的:
+Go 1.26.2以上で、このチェックアウトをビルドします。
+同じoperation、選択フィールド、変数、機能フラグで、利用者層やページ位置もなるべく揃えた正常応答を比較してください。
+権限エラーや部分応答は別に保管します。
 
 ```sh
-# ~/.zshrc など
-alias jsim=json-similarity
+go build -o dist/json-similarity .
+jsim=./dist/json-similarity
+old=examples/timeline-before.json
+new=examples/timeline-after.json
+"$jsim" diff --graphql "$old" "$new" --fail-on never
+"$jsim" types --graphql --name TimelineResponse "$old" "$new" > timeline.candidate.ts
 ```
 
-## 使い方
+この例では、次の3件を検出します。
+
+- `Tweet.legacy.full_text` に `null` が現れました。文字列として扱う前に分岐します。
+- `Tweet.legacy.favorite_count` は2件中1件で欠落しました。型に `?` を付けて未取得と0件を区別します。
+- 新しい `TweetUnavailable` は、通常の `Tweet` の全項目を任意にするのではなく、別の分岐で処理します。
+
+```ts
+import type { TimelineResponse } from "./timeline.candidate";
+type Result = TimelineResponse["data"]["timeline"]["entries"][number]["result"];
+export function label(row: Result): string {
+  switch (row.__typename) {
+    case "Tweet": return row.legacy.full_text ?? "本文なし";
+    case "TweetUnavailable": return "閲覧不可";
+    default: { const exhaustive: never = row; return exhaustive; }
+  }
+}
+```
+
+型候補と同じディレクトリに利用例を置き、手元のプロジェクトで `tsc --strict --noEmit` とデコーダーのテストを実行します。
+`types` に変更後だけを渡せば現行の観測型、前後両方を渡せば移行期間用の型候補になります。
+両方をまとめると未観測の組み合わせも許容し得るため、既存の型を直接上書きせず、差分をレビューしてください。
+
+`--graphql` は通常のJSON応答から `{data}` だけを残し、文字列の `__typename` ごとに集計します。
+`data` がオブジェクトではない場合、または `errors` が空配列以外の値を持つ場合は、入力全体を終了コード1で拒否し、レポートを出しません。
+GraphQLではデータとエラーの両方を返す部分応答も正当です。正常応答の比較に混ぜず、通常の `diff` や `types` に `--discriminator __typename` を付けて別に扱ってください。
+multipartや逐次配信の復元は対象外です。
+
+## CIと入力形式
 
 ```sh
-# 各ファイルを 1 サンプルとして
-json-similarity user1.json user2.json user3.json
-
-# JSON 配列を 1 ファイルにまとめて
-json-similarity --input=records.json --threshold=0.7
-
-# stdin から (NDJSON → 配列に変換)
-cat events.ndjson | jq -s '.' | json-similarity -i -
-
-# AI に渡しやすい JSON 出力
-json-similarity --format=json -i samples.json > analysis.json
-
-# パイプ時でもインデント整形を強制 (auto-compact のデフォルトを上書き)
-json-similarity --format=json --beautify -i samples.json | less
-
-# 対話ターミナルでも minify を強制 (AI に貼る前提でトークン節約)
-json-similarity --minify -i samples.json | pbcopy
+# 破壊的変更の候補があれば終了コード3。確認前に基準データを更新しない。
+"$jsim" diff --graphql --format json "$old" "$new" > drift.json
+# RESTなど、通常のJSON
+"$jsim" diff examples/before.json examples/after.json --fail-on never
+# 変更前後それぞれに複数の応答を渡す
+"$jsim" diff --samples old-array.json new-array.json
+"$jsim" diff --ndjson previous.ndjson - < current.ndjson
 ```
 
-## 設計
+- 通常は1ファイルが1応答です。ルートが配列でも分解しません。`--samples` は空でない配列の各要素を、`--ndjson` は空行を除く各行を1応答として扱います。全ファイルで同じ形式を指定します。標準入力は `-` で1回だけ使えます。入力はUTF-8で、先頭BOMは許容します。重複キー、末尾の余分なJSON、深さ256超はエラーです。
+- `diff` はテキスト、または `--format json` でバージョン付きJSONを出します。`--beautify` は整形、`--minify` は圧縮です。標準出力にはレポートだけを出します。`--fail-on breaking`（既定）は破壊的変更候補、`any` は全差分で **3** を返します。`never` は差分だけでは失敗しません。ほかは正常終了0、入出力・JSONエラー1、引数エラー2です。`go run` は終了コードを変えるため、CIではビルド済みバイナリを使います。
+- `types FILE...` は読み取り専用のTypeScript型を出します。既定の型名は `ApiResponse` です。`--name` には英大文字で始まる半角英数字とアンダースコアを指定します（RecordとReadonlyArrayは除く）。
+- 通常は値を表示しませんが、動的なキーを含むフィールド名は出力します。`--graphql` と `--discriminator KEY` は指定したタグ値を出力するため、個人情報やIDをタグにしないでください。両者は併用不可です。タグ欠損や文字列以外の値はタグなしの分岐に残ります。
+- `analyze [-i samples.json] [FILE...] [-t 0.85] [-f json|markdown]` は従来のJaccard係数による探索的な分類です。サブコマンドの省略も可能です。`--show-values` は生の例や識別値を出力するため、秘密情報には使わないでください。分類では配列の各要素ではなくサンプル全体で出現を数え、比較回数は件数の二乗に比例します。型の修正には `diff` と `types` を使ってください。
 
-### CLI 設計 (clig 準拠)
+## 判定の読み方
 
-- `-h` / `--help` / `-help` 全て help を表示。他フラグが不正でも先に help が出る
-- 引数なしで起動 → help を表示して exit 0 (ハングしない、エラーにしない)
-- `stdout` には解析結果のみ。警告・エラー・ステータスは `stderr`
-- exit code: `0`=成功 / `1`=ランタイムエラー (ファイル不在等) / `2`=引数の誤用
-- `-` を渡せば stdin から読む。stdin が TTY のときは即座にエラー
-- `--flag=value` と `--flag value` の両形式を受け付ける
-- 位置引数とフラグの順序非依存。`json-similarity a.json --threshold=0.7` でも動く
-- JSON 整形は自動判定: stdout が TTY のとき整形、パイプ/リダイレクトのとき minify。`--beautify` / `--minify` で明示上書き可能
+`$.items[*].price` は配列の各要素の価格です。ドットを含むキーなどは `$["a.b"]` のように表します。
+タグを含むパスは表示用であり、実行可能なクエリではありません。
+フィールドの出現率は、同じ分岐で**親がオブジェクトだった回数**を分母にします。1つのパスに複数の指摘が付くことがあります。
 
-### 標準パッケージのみ
+| 重要度 | 観測した変化 |
+| --- | --- |
+| breaking | 常に存在したキーの欠落、新たな型やnull、新しい分岐 |
+| review | 任意項目や分岐を今回観測できない、片側の配列に要素がない |
+| compatible | 項目の追加、型候補の減少、任意だった項目が今回すべてに存在 |
 
-- 引数解析: `flag` パッケージ + 自前の order-independent reorderer
-- JSON: `encoding/json`
-- ソート: `slices.SortFunc` / `slices.Sorted` (Go 1.21+, iter ベース)
-- マップキー走査: `maps.Keys` (Go 1.23+)
+未知のキーを無視するクライアントを想定しています。厳格なデコーダーでは `--fail-on any` も検討してください。
+空配列だけでは要素型を決められないため `unknown` とします。
+値、件数、順番、タグに指定していない列挙値、IDの精度、日付形式などの意味は比較しません。キーの改名も推定しません。
+観測結果はAPIの契約を保証しません。複数回の取得結果と実際の利用箇所を確認してください。
 
-外部依存ゼロなので `go install` 一発で配布できる。
+## 開発と検証
 
-### コア構造
+`sh scripts/verify.sh` または `mise run verify` で整形、vet、raceテスト、ビルド、実CLI検証を行います。
+raceテストにはCコンパイラが必要です。`mise run bench` は合成データ2件の読み込みと比較を、`mise run fuzz` はトークンから直接集計する経路とオブジェクトを構築する経路の一致を検査します。
 
-```
-ProfileOf(value)                   各サンプルを (path, kind) 集合に展開
-  ↓
-Cluster(profiles, threshold)       Jaccard 係数 + Union-Find でクラスタリング
-  ↓
-Summarize(profiles, group)         クラスタごとに required / optional を集計
-  ↓
-FindDiscriminators(profiles, ...)  クラスタ判別フィールドを検出
-  ↓
-WriteMarkdown / WriteJSON          AI プロンプト用に整形
-```
-
-## テスト
-
-```sh
-go test ./...
-go test -race -cover ./...
-```
-
-## 出力例
-
-入力に `type: "User"` と `type: "DeletedUser"` のサンプルが混在している場合 (削除済みユーザを omit せず墓石レコードとして返す API レスポンスでよくあるパターン)。出力自体は英語:
-
-```
-# JSON Shape Analysis
-
-Variants: 2
-
-## Discriminator Candidates
-- `$.type`: cluster1=[User] / cluster2=[DeletedUser]
-
-## Variant 1 (3 samples)
-
-### Required
-- `$`: object
-- `$.type`: string (e.g. User)
-- `$.id`: string (e.g. u_1, u_2, u_3)
-- `$.name`: string (e.g. Alice, Bob, Carol)
-- `$.email`: string (e.g. alice@example.com, bob@example.com, carol@example.com)
-
-### Optional
-- `$.verified`: boolean [present in 33% of samples] (e.g. true)
-
-### Representative Sample
-...
-
-## Variant 2 (1 sample)
-
-### Required
-- `$`: object
-- `$.type`: string (e.g. DeletedUser)
-- `$.id`: string (e.g. u_4)
-- `$.deleted_at`: string (e.g. 2025-04-12T10:30:00Z)
-```
-
-このサマリを Claude などに渡して `type Response = User | DeletedUser` のような discriminated union を生成させる運用を想定している。
-
-## 制約
-
-- 配列内ヘテロ要素 (GraphQL Union 配列など) は要素ごとに kind が分かれる旨だけ集計する
-- `encoding/json` がデフォルトで数値を `float64` にデシリアライズするため、`int64` に収まらない大きな整数は精度が落ちる。これが問題になるユースケースが出たら `json.Decoder.UseNumber()` への切り替えを検討
-- 値カーディナリティを抑制したサンプリングはしておらず、全 distinct 値を保持する。10 万サンプルの ID フィールドなどではメモリを消費するので、必要なら入力前に間引くこと
+`internal/shape` はパスごとに型と出現数を集計し、キーをソートして比較・型生成します。
+通常の比較はクラスタリングを通さず、JSONトークンを直接集計します。タグを指定した場合は、最後にタグが現れても判定できるよう、応答単位でオブジェクトを構築します。
+通常のJSONではUTF-8検証のためファイル全体をメモリに読み込みます。大量の応答には1行ずつ読むNDJSONが適しています。異なるキーやタグの数に応じたメモリは必要です。

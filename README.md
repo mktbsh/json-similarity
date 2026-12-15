@@ -1,149 +1,71 @@
 # json-similarity
 
-English | [日本語](./README.ja.md)
+English | [日本語](README.ja.md)
 
-A CLI that computes JSON shape similarity using the Jaccard coefficient and emits a summary intended to be fed to an AI agent for type-definition generation. Implemented with the Go 1.26 standard library only — no external dependencies.
+Compare two captured API responses, find places where a client can break, and generate a TypeScript candidate for review. Local Go CLI; no network calls or third-party Go dependencies. The examples are synthetic, not a live X/Twitter schema.
 
-## Build
+## Fix a GraphQL client
 
-```sh
-# Go 1.26 is required
-go version
-
-# Local build
-go build -o json-similarity .
-
-# Size-optimized release build
-go build -ldflags="-s -w" -trimpath -o json-similarity .
-
-# Or install directly
-go install github.com/mktbsh/json-similarity@latest
-```
-
-If you find the binary name long to type, a shell alias is the practical fix:
+Build from this checkout (Go 1.26.2+). Capture successes from the **same operation, selection set, variables, flags and comparable sample populations**. Separate authorization errors, pagination differences and partial results before comparing.
 
 ```sh
-# in ~/.zshrc or similar
-alias jsim=json-similarity
+go build -o dist/json-similarity .
+jsim=./dist/json-similarity
+old=examples/timeline-before.json
+new=examples/timeline-after.json
+"$jsim" diff --graphql "$old" "$new" --fail-on never
+"$jsim" types --graphql --name TimelineResponse "$old" "$new" > timeline.candidate.ts
 ```
 
-## Usage
+The example reports three risks. For the `Tweet` case, `legacy.full_text` now needs a null guard, and `favorite_count` was present in only 1 of 2 tweets. The new `TweetUnavailable` case needs a separate branch, not a global widening of all Tweet fields.
+
+```ts
+import type { TimelineResponse } from "./timeline.candidate";
+type Result = TimelineResponse["data"]["timeline"]["entries"][number]["result"];
+export function label(row: Result): string {
+  switch (row.__typename) {
+    case "Tweet": return row.legacy.full_text ?? "(text unavailable)";
+    case "TweetUnavailable": return "(unavailable)";
+    default: { const exhaustive: never = row; return exhaustive; }
+  }
+}
+```
+
+Try that consumer in the same directory. Run your project's TypeScript checker (`tsc --strict --noEmit`) and decoder tests before moving the changes into your client. One input to `types` models only that capture. Multiple inputs **merge observations**: both old and new clients' payloads can be represented during a rollout, but merging may also admit combinations never observed. No source files are modified.
+
+`--graphql` accepts the ordinary JSON response envelope, retains `{data}` only, and groups objects by string `__typename`. It requires an object-valued `data`; a nonempty or malformed `errors` field rejects the whole invocation with exit 1 and no report. This is a conservative success-only policy. Partial data plus errors is valid GraphQL: track it separately with ordinary `diff` / `types --discriminator __typename`. Incremental delivery and multipart responses are not decoded.
+
+## CI and input modes
 
 ```sh
-# Each file is treated as one sample
-json-similarity user1.json user2.json user3.json
-
-# Provide all samples as a single JSON array
-json-similarity --input=records.json --threshold=0.7
-
-# Read from stdin (NDJSON → array via jq)
-cat events.ndjson | jq -s '.' | json-similarity -i -
-
-# JSON output, easier for further programmatic processing
-json-similarity --format=json -i samples.json > analysis.json
-
-# Force indented JSON when piping (override the auto-compact default)
-json-similarity --format=json --beautify -i samples.json | less
-
-# Force compact JSON in an interactive terminal (saves tokens for AI prompts)
-json-similarity --minify -i samples.json | pbcopy
+# Nonzero on risk; never replace the baseline before reviewing this report.
+"$jsim" diff --graphql --format json "$old" "$new" > drift.json
+# Ordinary REST, arrays preserved:
+"$jsim" diff examples/before.json examples/after.json --fail-on never
+# Multiple captured responses per side:
+"$jsim" diff --samples old-array.json new-array.json
+"$jsim" diff --ndjson previous.ndjson - < current.ndjson
 ```
 
-Run `json-similarity --help` for the full option list.
+- By default each file is one response, including a root array. `--samples` unwraps one nonempty array per file; `--ndjson` consumes one response per nonblank line. One mode applies to all paths. Use `-` once for stdin. UTF-8, optional leading BOM, no duplicate keys or trailing values, maximum depth 256.
+- `diff` emits text or versioned JSON (`--format json`, `--beautify` / `--minify`). Only reports go to stdout. `--fail-on breaking` (default) returns **3** on observed breaking changes, `any` on any change, `never` on none of them. Exit 0 otherwise, 1 for invalid input or I/O, 2 for usage. Use the compiled executable: `go run` remaps status codes.
+- `types FILE...` emits a readonly TypeScript alias (`--name ApiResponse` by default; uppercase ASCII initial, ASCII alphanumerics and underscores, except Record and ReadonlyArray). No examples or scalar values are printed by default. Property names, including dynamic keys, are visible. `--discriminator KEY` and `--graphql` explicitly reveal the selected tag values and are mutually exclusive. Pick low-cardinality public labels only. Missing or non-string tags stay in an untagged branch.
+- `analyze [-i samples.json] [FILE...] [-t 0.85] [-f json|markdown]` preserves exploratory Jaccard clustering. Legacy invocations without a subcommand also work. Only `--show-values` restores raw samples/discriminator values; never use it with secrets. The legacy summary counts paths per whole sample, not per array member. Pairwise comparisons are quadratic. Use `diff` and `types` for client changes.
 
-## Why
+## Interpreting evidence
 
-API responses — especially from GraphQL endpoints — change shape frequently and unpredictably across record types. Hand-written struct definitions silently break when fields appear, disappear, or move to a different variant. This tool helps you:
+`$.items[*].price` describes an element property, not a particular index. Literal keys use JSON-quoted brackets when needed, e.g. `$["a.b"]`. Tag selectors are descriptive paths, not executable queries. Presence counts are relative to observed **object parents in the same variant**, not all root responses. Changes count findings, not unique paths.
 
-1. Collect a batch of real responses (say, 100 records of one resource type, 20 of another).
-2. Cluster them by structural similarity to recover the underlying variants (e.g. `User | DeletedUser | SuspendedUser`).
-3. Hand the resulting summary to an AI agent, which produces accurate discriminated unions instead of the over-flattened types you'd get from feeding raw JSON.
+| Severity | Observed evidence |
+| --- | --- |
+| breaking | Previously always-present field absent at least once, new kind (including null), new tagged branch |
+| review | Previously optional field or branch not observed, no array elements on one side |
+| compatible | New field, fewer observed kinds, formerly optional field now always present |
 
-The clustering, required/optional analysis, and discriminator detection happen in this tool. The naming, branding, and final type design happen in the AI step. Splitting the work this way keeps the AI's context small and its output focused.
+Assumes a response reader that ignores extra fields; strict decoders may need `--fail-on any`. Empty arrays yield unknown element types. Order, length, scalar value changes, untagged enum changes, ID precision, formats, renamed fields and semantic constraints are not inferred. Missing samples are **not** evidence of an upstream contract guarantee. Compare repeated captures and review before updating baselines.
 
-## Design
+## Development
 
-### CLI design (clig-aligned)
+`sh scripts/verify.sh` (or `mise run verify`) checks formatting, vet, race tests, build and process-level CLI fixtures. Race tests require a C compiler. `mise run bench` measures decoding and comparison of two synthetic inputs; `mise run fuzz` checks equivalence of direct and materialized decoding.
 
-- `-h` / `--help` / `-help` all show help. Help is printed even when other flags are invalid, by short-circuiting on `-h` before flag parsing.
-- No-args invocation prints help and exits 0 — never hangs, never errors.
-- Only analysis output goes to `stdout`; warnings, errors, and status messages go to `stderr`.
-- Exit codes: `0` = success, `1` = runtime error (file not found etc.), `2` = usage error (bad flag).
-- Pass `-` to read from stdin. If stdin is a TTY, the program errors immediately with a hint instead of hanging.
-- Both `--flag=value` and `--flag value` are accepted.
-- Flags and positional arguments are order-independent: `json-similarity a.json --threshold=0.7` works.
-- JSON formatting auto-detects: indented when stdout is a TTY, compact when piped or redirected. Override with `--beautify` or `--minify`.
-
-### Standard library only
-
-- Argument parsing: `flag` package + a small order-independent reorderer.
-- JSON: `encoding/json`.
-- Sorting: `slices.SortFunc` / `slices.Sorted` (Go 1.21+, iter-based).
-- Map iteration: `maps.Keys` (Go 1.23+).
-
-Zero external dependencies — `go install` ships the whole tool.
-
-### Pipeline
-
-```
-ProfileOf(value)                   expand each sample into a (path, kind) set
-  ↓
-Cluster(profiles, threshold)       cluster via Jaccard similarity + Union-Find
-  ↓
-Summarize(profiles, group)         per-cluster required / optional fields
-  ↓
-FindDiscriminators(profiles, ...)  detect fields that distinguish clusters
-  ↓
-WriteMarkdown / WriteJSON          format for AI prompt or downstream processing
-```
-
-## Tests
-
-```sh
-go test ./...
-go test -race -cover ./...
-```
-
-## Output example
-
-For input mixing `type: "User"` and `type: "DeletedUser"` samples (a common API response pattern where deleted records are returned as a tombstone rather than omitted):
-
-```
-# JSON Shape Analysis
-
-Variants: 2
-
-## Discriminator Candidates
-- `$.type`: cluster1=[User] / cluster2=[DeletedUser]
-
-## Variant 1 (3 samples)
-
-### Required
-- `$`: object
-- `$.type`: string (e.g. User)
-- `$.id`: string (e.g. u_1, u_2, u_3)
-- `$.name`: string (e.g. Alice, Bob, Carol)
-- `$.email`: string (e.g. alice@example.com, bob@example.com, carol@example.com)
-
-### Optional
-- `$.verified`: boolean [present in 33% of samples] (e.g. true)
-
-### Representative Sample
-...
-
-## Variant 2 (1 sample)
-
-### Required
-- `$`: object
-- `$.type`: string (e.g. DeletedUser)
-- `$.id`: string (e.g. u_4)
-- `$.deleted_at`: string (e.g. 2025-04-12T10:30:00Z)
-```
-
-Feed this summary to Claude (or any LLM) to generate a discriminated union like `type Response = User | DeletedUser`.
-
-## Limitations
-
-- For arrays containing heterogeneous element types (e.g. GraphQL union arrays), the tool records that multiple kinds appear under the `[*]` path but does not split them into separate per-element schemas.
-- `encoding/json` decodes numbers as `float64` by default, so integers outside the `int64` range lose precision. Switch to `json.Decoder.UseNumber()` if this becomes an issue.
-- All distinct primitive values are retained for sample display and enum detection — no reservoir sampling. With 100k samples and high-cardinality fields like IDs, memory usage grows. Pre-thin the input if needed.
+`internal/shape` accumulates observations at each structural path, then compares sorted keys or writes TypeScript. It bypasses clustering. Untagged decoding aggregates directly from tokens; tagged mode materializes each response to allow late discriminators. The raw file is buffered for UTF-8 validation; prefer NDJSON for large captures. Distinct keys and tags still use memory.
